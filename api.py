@@ -4,8 +4,9 @@ api.py
 ======
 Expoe o fluxo de deteccao de arara-azul (mesmo modelo do 5_testar.py) como uma
 API REST com FastAPI. Recebe uma imagem via upload, roda a deteccao, sobe a
-imagem com as caixas desenhadas para o S3 (bucket publico) e devolve se a
-arara foi encontrada e a URL publica da imagem processada.
+imagem original para um bucket confiavel e a imagem com caixas desenhadas para
+o S3 (bucket publico), e devolve se a arara foi encontrada e a URL publica da
+imagem processada.
 
 Uso:
     uvicorn api:app --reload
@@ -41,6 +42,7 @@ from ultralytics import YOLO
 CONF = 0.55        # confianca minima. Abaixo disto, consideramos "nao e arara".
 IOU = 0.3          # menor = funde caixas sobrepostas (evita marcar a mesma arara 2x)
 S3_BUCKET_NAME = "ai-pipeline-project-s3-client"
+S3_TRUSTED_BUCKET_NAME = "ai-pipeline-project-s3-trusted"
 EXTENSOES_VALIDAS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 ORIGENS_PERMITIDAS = ["http://44.196.162.170/", "http://localhost:4200"]
 # ------------------------------------------------------------------
@@ -98,6 +100,12 @@ def detectar(imagem: UploadFile = File(...)) -> ResultadoDeteccao:
         entrada = tmp_dir / f"{request_id}{sufixo}"
         with entrada.open("wb") as f:
             f.write(imagem.file.read())
+
+        s3_key_original = f"{request_id}{sufixo}"
+        try:
+            s3_client.upload_file(str(entrada), S3_TRUSTED_BUCKET_NAME, s3_key_original)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Falha ao enviar imagem original para o S3: {exc}") from exc
 
         resultados = modelo.predict(
             source=str(entrada), conf=CONF, iou=IOU, save=True,
