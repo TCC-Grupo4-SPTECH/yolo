@@ -41,10 +41,10 @@ from ultralytics import YOLO
 # ------------------------------------------------------------------
 CONF = 0.55        # confianca minima. Abaixo disto, consideramos "nao e arara".
 IOU = 0.3          # menor = funde caixas sobrepostas (evita marcar a mesma arara 2x)
-S3_BUCKET_NAME = "ai-pipeline-project-s3-client"
-S3_TRUSTED_BUCKET_NAME = "ai-pipeline-project-s3-trusted"
+S3_BUCKET_NAME = "ai-pipeline-macaw-project-s3-client"
+S3_TRUSTED_BUCKET_NAME = "ai-pipeline-macaw-project-s3-trusted"
 EXTENSOES_VALIDAS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
-ORIGENS_PERMITIDAS = ["http://44.196.162.170/", "http://localhost:4200"]
+ORIGENS_PERMITIDAS = ["http://107.21.219.249/", "http://localhost:4200"]
 # ------------------------------------------------------------------
 
 modelo: YOLO | None = None
