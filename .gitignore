@@ -1,2 +1,5 @@
 /runs/detect/deteccoes_arara/
 /teste
+/.venv/
+/dataset
+/treino_log.txt
