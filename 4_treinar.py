@@ -1,12 +1,12 @@
 # -*- coding: utf-8 -*-
 """
-4_treinar.py  (Opcao B — treino estabilizado)
+4_treinar.py  (treino estabilizado — experimento 2)
 =============================================
 Treina um detector YOLOv8 para a classe arara_azul. Ajustes em relacao a
 versao anterior, para evitar a instabilidade que fazia o treino parar cedo:
   - lr0 menor (0.003) e warmup maior  -> comeco mais suave
   - cos_lr=True                       -> decaimento suave da taxa
-  - patience=50                       -> nao para cedo demais
+  - patience=20                       -> interrompe se a validacao estagnar
   - modelo yolov8m (sua GPU aguenta)  -> um pouco mais forte
 
 Saidas em runs/detect/<NOME>/: best.pt, results.csv, confusion_matrix.png, etc.
@@ -23,10 +23,10 @@ import torch
 # ------------------------------------------------------------------
 MODELO_BASE = "yolov8m.pt"   # 'm' = medium. Se a GPU faltar memoria, volte p/ 'yolov8s.pt'.
 DATA = "dataset/final/data.yaml"
-EPOCAS = 60
+EPOCAS = 100
 IMGSZ = 640
 BATCH = 8                    # RTX 3050 tem 4GB; batch 8 e seguro p/ yolov8m. Se faltar, use 4.
-NOME = "arara_yolov8m_neg"
+NOME = "arara_yolov8m_neg_exp2"
 # ------------------------------------------------------------------
 
 
@@ -50,7 +50,7 @@ def main():
         batch=BATCH,
         device=device,
         name=NOME,
-        patience=50,          # mais paciencia antes de parar
+        patience=20,          # evita prolongar o treino sem melhora na validacao
         lr0=0.003,            # taxa inicial menor (estabiliza)
         warmup_epochs=5,      # aquecimento mais longo
         cos_lr=True,          # decaimento suave da taxa de aprendizado

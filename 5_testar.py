@@ -29,10 +29,10 @@ import boto3
 from ultralytics import YOLO
 
 # ------------------------------------------------------------------
-CONF = 0.55        # confianca minima. Abaixo disto, consideramos "nao e arara".
+CONF = 0.55        # mantido conservador ate calibrar com um conjunto rotulado maior.
 IOU = 0.3        # menor = funde caixas sobrepostas (evita marcar a mesma arara 2x)
 PADRAO_ENTRADA = Path("teste")
-S3_BUCKET_NAME = "ai-pipeline-project-s3-client"
+S3_BUCKET_NAME = "ai-pipeline-macaw-project-s3-client"
 # ------------------------------------------------------------------
 
 
