@@ -3,3 +3,4 @@
 /.venv/
 /dataset
 /treino_log.txt
+/__pycache__
