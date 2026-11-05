@@ -59,21 +59,30 @@ def main():
     resultados = modelo.predict(source=str(entrada), conf=CONF, iou=IOU, save=True,
                                 name="deteccoes_arara", exist_ok=True)
 
-    print("\n==== RESULTADO DO TESTE ====")
+    print("\n==== RESULTADO POR ARQUIVO ====")
     n_arara, n_nao = 0, 0
-    for r in resultados:
+    total = len(resultados)
+    for indice, r in enumerate(resultados, start=1):
         nome = Path(r.path).name
         confs = sorted((float(b.conf[0]) for b in r.boxes), reverse=True)
         if confs:
             n_arara += 1
-            qtd = len(confs)
-            cs = ", ".join(f"{c:.2f}" for c in confs)
-            print(f"  [E ARARA-AZUL]  {nome}: {qtd} detec. (conf: {cs})")
+            deteccoes = ", ".join(f"{conf:.2f}" for conf in confs)
+            print(
+                f"[{indice}/{total}] COM ARARA | {nome} | "
+                f"{len(confs)} deteccao(oes), confianca(s): {deteccoes}"
+            )
         else:
             n_nao += 1
-            print(f"  [NAO e arara]   {nome}: nenhuma deteccao acima de {CONF}")
+            print(
+                f"[{indice}/{total}] SEM ARARA | {nome} | "
+                f"nenhuma deteccao acima da confianca {CONF:.2f}"
+            )
 
-    print(f"\nResumo: {n_arara} imagem(ns) com arara-azul, {n_nao} sem.")
+    print("\n==== RESUMO ====")
+    print(f"Com arara: {n_arara} imagem(ns)")
+    print(f"Sem arara: {n_nao} imagem(ns)")
+    print(f"Total processado: {total} imagem(ns)")
     if resultados:
         print(f"\n>>> Imagens com caixas salvas em:\n    {Path(resultados[0].save_dir).resolve()}")
     print("\nDica: se sobrar caixa dupla na mesma arara, diminua o IOU (ex.: 0.3).")
