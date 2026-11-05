@@ -216,6 +216,53 @@ nao deve ser apresentado como precisao/recall geral. As metricas de validacao
 sao boas como referencia, mas as imagens de validacao e a matriz apontam para
 possiveis problemas de rotulagem/falsos positivos que merecem auditoria.
 
+### Teste manual adicional da Tentativa 2 — 30 imagens
+
+O teste foi realizado com o modelo `arara_yolov8m_neg_exp2`. O conjunto continha
+30 imagens, com as categorias reais informadas pelo usuario e o resumo agregado
+exibido apos o teste:
+
+| Resultado real / saida do modelo | Quantidade |
+|---|---:|
+| Imagens de arara-azul no conjunto | `9` |
+| Imagens que nao eram arara-azul no conjunto | `21` |
+| Imagens em que o modelo retornou arara-azul | `8` |
+| Imagens em que o modelo nao detectou arara-azul | `22` |
+| Total de imagens testadas | `30` |
+
+### Observacoes qualitativas das imagens revisadas
+
+- Em uma imagem de uma arara-azul parcialmente encoberta por um galho, o
+  modelo gerou duas caixas sobrepostas para o mesmo animal, uma delas cobrindo
+  uma regiao mais ampla. A oclusao e a perspectiva podem ter contribuido para
+  a duplicidade, mas isso nao pode ser confirmado apenas pela imagem.
+- Em uma imagem com duas araras-azuis sobre cactos, o modelo nao as detectou
+  corretamente.
+- Em uma imagem com varias ararinhas-azuis de outra especie, uma ave foi
+  detectada como arara-azul, caracterizando um falso positivo para a classe
+  alvo deste projeto.
+- Em uma imagem com duas araras-azuis sobre uma pedra, o modelo nao detectou
+  corretamente as aves.
+
+Esses exemplos mostram dois casos observados de falha em imagens da classe
+alvo e um falso positivo em uma imagem de outra especie. A imagem com duas
+caixas sobrepostas conta como uma unica imagem detectada no resumo do
+`5_testar.py`: o resumo agrega por imagem, nao pelo numero de caixas. Portanto,
+essa duplicidade prejudica a qualidade da deteccao, mas nao explica por si so
+uma contagem adicional de imagem no total de 8.
+
+O resultado agregado nao informa quais imagens compoem cada grupo de saida.
+Assim, nao e possivel determinar quantas das 9 imagens de arara foram
+detectadas (verdadeiros positivos) ou perdidas (falsos negativos), nem quantas
+das 21 imagens negativas foram corretamente rejeitadas (verdadeiros negativos)
+ou tiveram deteccao (falsos positivos). Portanto, nao se pode calcular
+precisao, recall ou acuracia deste teste apenas com essas contagens.
+
+Os casos revisados identificam erros pontuais, mas nao informam o resultado
+individual das outras imagens. Para calcular as metricas da rodada, registrar
+cada predicao e cruzar a categoria real com a saida do modelo. As contagens
+agregadas, por si so, nao permitem obter a matriz de confusao completa.
+
 ### Ajustes para a proxima tentativa
 
 - Manter os hiperparametros de treino por mais uma comparacao; nao ha evidencias
@@ -228,6 +275,6 @@ possiveis problemas de rotulagem/falsos positivos que merecem auditoria.
 - Avaliar um conjunto maior, separado do treino, com araras e negativos
   representativos (incluindo desenhos e fantasias). Registrar a confianca de
   cada imagem para calibrar `CONF`; nao aumentar o limiar apenas com base nos
-  cinco exemplos atuais.
+  resultados agregados, sem identificar os erros por imagem.
 - Na proxima execucao, comparar metricas de um mesmo checkpoint e validacao,
   incluindo os valores por epoca do `results.csv`.
