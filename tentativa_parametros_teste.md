@@ -224,8 +224,8 @@ exibido apos o teste:
 
 | Resultado real / saida do modelo | Quantidade |
 |---|---:|
-| Imagens de arara-azul no conjunto | `9` |
-| Imagens que nao eram arara-azul no conjunto | `21` |
+| Imagens da especie-alvo (arara-azul) no conjunto | `4` |
+| Imagens que nao eram da especie-alvo | `26` |
 | Imagens em que o modelo retornou arara-azul | `8` |
 | Imagens em que o modelo nao detectou arara-azul | `22` |
 | Total de imagens testadas | `30` |
@@ -236,25 +236,24 @@ exibido apos o teste:
   modelo gerou duas caixas sobrepostas para o mesmo animal, uma delas cobrindo
   uma regiao mais ampla. A oclusao e a perspectiva podem ter contribuido para
   a duplicidade, mas isso nao pode ser confirmado apenas pela imagem.
-- Em uma imagem com duas araras-azuis sobre cactos, o modelo nao as detectou
-  corretamente.
+- Em quatro imagens de arara-azul-de-lear, o modelo gerou deteccoes como
+  arara-azul, com confiancas `0.86`, `0.70`, `0.61` e `0.83`. Como essa especie
+  nao e o alvo do projeto, sao falsos positivos.
 - Em uma imagem com varias ararinhas-azuis de outra especie, uma ave foi
   detectada como arara-azul, caracterizando um falso positivo para a classe
-  alvo deste projeto.
-- Em uma imagem com duas araras-azuis sobre uma pedra, o modelo nao detectou
-  corretamente as aves.
+  alvo deste projeto. A confianca dessa deteccao foi `0.55`, no limiar usado
+  pelo teste.
 
-Esses exemplos mostram dois casos observados de falha em imagens da classe
-alvo e um falso positivo em uma imagem de outra especie. A imagem com duas
-caixas sobrepostas conta como uma unica imagem detectada no resumo do
-`5_testar.py`: o resumo agrega por imagem, nao pelo numero de caixas. Portanto,
-essa duplicidade prejudica a qualidade da deteccao, mas nao explica por si so
-uma contagem adicional de imagem no total de 8.
+Os exemplos revisados confirmam falsos positivos em imagens de duas especies
+que nao sao o alvo. A imagem com duas caixas sobrepostas conta como uma unica
+imagem detectada no resumo do `5_testar.py`: o resumo agrega por imagem, nao
+pelo numero de caixas. Portanto, essa duplicidade prejudica a localizacao, mas
+nao explica por si so uma contagem adicional de imagem no total de 8.
 
 O resultado agregado nao informa quais imagens compoem cada grupo de saida.
-Assim, nao e possivel determinar quantas das 9 imagens de arara foram
+Assim, nao e possivel determinar quantas das 4 imagens da especie-alvo foram
 detectadas (verdadeiros positivos) ou perdidas (falsos negativos), nem quantas
-das 21 imagens negativas foram corretamente rejeitadas (verdadeiros negativos)
+das 26 imagens nao alvo foram corretamente rejeitadas (verdadeiros negativos)
 ou tiveram deteccao (falsos positivos). Portanto, nao se pode calcular
 precisao, recall ou acuracia deste teste apenas com essas contagens.
 
