@@ -13,6 +13,12 @@ Uso:
 
 Endpoints:
     POST /detectar   (multipart/form-data, campo "imagem")
+    GET  /listagem-cameras
+
+    Resposta 200:
+    {
+        "cameras": ["cam01", "cam02"]
+    }
 
     Resposta 200:
     {
@@ -110,6 +116,10 @@ class ResultadoAvistamento(BaseModel):
     frames: list[ResultadoFrame]
 
 
+class ResultadoListagemCameras(BaseModel):
+    cameras: list[str]
+
+
 def achar_melhor_pt() -> Path | None:
     candidatos = list(Path("runs").rglob("best.pt"))
     return max(candidatos, key=lambda p: p.stat().st_mtime) if candidatos else None
@@ -183,6 +193,29 @@ def detectar(imagem: UploadFile = File(...)) -> ResultadoDeteccao:
             raise HTTPException(status_code=502, detail=f"Falha ao enviar imagem para o S3: {exc}") from exc
 
     return ResultadoDeteccao(arara_presente=arara_presente, url_s3=montar_url_publica(s3_key))
+
+
+@app.get("/listagem-cameras", response_model=ResultadoListagemCameras)
+def listagem_cameras() -> ResultadoListagemCameras:
+    prefixo = f"{PREFIXO_AVISTAMENTOS}/"
+    try:
+        paginador = s3_client.get_paginator("list_objects_v2")
+        paginas = paginador.paginate(
+            Bucket=S3_BUCKET_NAME,
+            Prefix=prefixo,
+            Delimiter="/",
+        )
+        cameras = {
+            item["Prefix"][len(prefixo):].rstrip("/")
+            for pagina in paginas
+            for item in pagina.get("CommonPrefixes", [])
+            if item.get("Prefix", "").startswith(prefixo)
+            and item["Prefix"][len(prefixo):].rstrip("/")
+        }
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Falha ao listar câmeras no S3: {exc}") from exc
+
+    return ResultadoListagemCameras(cameras=sorted(cameras))
 
 
 def _enviar_json(bucket: str, key: str, dados) -> None:
