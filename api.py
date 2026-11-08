@@ -23,7 +23,12 @@ Endpoints:
     POST /avistamento   (multipart/form-data)
         imagens:   varios arquivos no mesmo campo (frames de UM avistamento)
         camera_id: opcional, padrao "cam01" (letras, numeros, "-" e "_")
-        metadata:  opcional, JSON em texto enviado pela borda (inicio, fim, ...)
+        id_avistamento: opcional, id gerado pela borda (mesmo formato do camera_id).
+                   Vira o nome da pasta no S3; reenviar o mesmo id SOBRESCREVE a
+                   pasta em vez de duplicar. Sem ele, a API gera um uuid.
+        metadata:  opcional, JSON em texto enviado pela borda (inicio, fim, ...).
+                   Se tiver "inicio", a <data> da pasta e a do avistamento (UTC);
+                   senao, a do recebimento.
 
     Roda o modelo em todos os frames e decide pelo avistamento inteiro: e arara
     se pelo menos MIN_FRAMES_ARARA frames tiverem deteccao (ou todos, se vierem
@@ -79,7 +84,7 @@ PREFIXO_AVISTAMENTOS = "avistamentos"
 
 modelo: YOLO | None = None
 s3_client = boto3.client("s3")
-_CAMERA_ID_VALIDO = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_ID_VALIDO = re.compile(r"^[A-Za-z0-9_-]{1,64}$")   # camera_id e id_avistamento (seguro p/ chave S3)
 
 
 class ResultadoDeteccao(BaseModel):
@@ -185,10 +190,24 @@ def _enviar_json(bucket: str, key: str, dados) -> None:
                          Body=json.dumps(dados, ensure_ascii=False, indent=2).encode("utf-8"))
 
 
+def _data_do_avistamento(metadados) -> datetime | None:
+    """Data/hora (UTC) do campo "inicio" do metadata da borda, se existir e for valido."""
+    if not isinstance(metadados, dict) or not isinstance(metadados.get("inicio"), str):
+        return None
+    try:
+        inicio = datetime.fromisoformat(metadados["inicio"])
+    except ValueError:
+        return None
+    if inicio.tzinfo is None:
+        inicio = inicio.replace(tzinfo=timezone.utc)
+    return inicio.astimezone(timezone.utc)
+
+
 @app.post("/avistamento", response_model=ResultadoAvistamento)
 def avistamento(
     imagens: list[UploadFile] = File(...),
     camera_id: str = Form("cam01"),
+    id_avistamento: str | None = Form(None),
     metadata: str | None = Form(None),
 ) -> ResultadoAvistamento:
     # ---- validacoes (antes de gravar qualquer coisa no S3) ----
@@ -198,9 +217,12 @@ def avistamento(
         raise HTTPException(status_code=400,
                             detail=f"Maximo de {MAX_FRAMES_AVISTAMENTO} imagens por avistamento "
                                    f"(recebidas: {len(imagens)}).")
-    if not _CAMERA_ID_VALIDO.match(camera_id):
+    if not _ID_VALIDO.match(camera_id):
         raise HTTPException(status_code=400,
                             detail="camera_id invalido: use so letras, numeros, '-' e '_' (ate 64).")
+    if id_avistamento is not None and not _ID_VALIDO.match(id_avistamento):
+        raise HTTPException(status_code=400,
+                            detail="id_avistamento invalido: use so letras, numeros, '-' e '_' (ate 64).")
     sufixos = [Path(img.filename or "").suffix.lower() for img in imagens]
     invalidas = [img.filename or "(sem nome)" for img, suf in zip(imagens, sufixos)
                  if suf not in EXTENSOES_VALIDAS]
@@ -213,9 +235,12 @@ def avistamento(
         except json.JSONDecodeError as exc:
             raise HTTPException(status_code=400, detail=f"metadata nao e um JSON valido: {exc}") from exc
 
-    id_avistamento = uuid.uuid4().hex
+    id_avistamento = id_avistamento or uuid.uuid4().hex
     recebido_em = datetime.now(timezone.utc)
-    prefixo = f"{PREFIXO_AVISTAMENTOS}/{camera_id}/{recebido_em:%Y-%m-%d}/{id_avistamento}"
+    # a data da pasta e a do AVISTAMENTO: um reenvio atrasado (fila da borda) cai na
+    # mesma pasta do envio original, mesmo que seja reenviado em outro dia
+    data_pasta = _data_do_avistamento(metadados_borda) or recebido_em
+    prefixo = f"{PREFIXO_AVISTAMENTOS}/{camera_id}/{data_pasta:%Y-%m-%d}/{id_avistamento}"
 
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)

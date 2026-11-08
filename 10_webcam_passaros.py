@@ -24,6 +24,8 @@ trecho. O resultado vai para
 
 Envio para a nuvem (opcional): se API_URL estiver preenchida, uma thread envia
 cada pasta de pendentes/ para POST /avistamento do api.py, sem travar a camera.
+O id do avistamento (nome da pasta) vai no campo "id_avistamento" e vira o nome
+da pasta no S3: o mesmo id na borda e na nuvem, e reenvios nao duplicam.
     200          -> pasta vai para avistamentos/enviados/   (+ resultado_api.json)
     erro 4xx     -> pasta vai para avistamentos/rejeitados/ (+ erro_api.txt)
     sem conexao
@@ -228,8 +230,11 @@ def enviar_avistamento(pasta: Path) -> bool:
         with ExitStack() as pilha:
             arquivos = [("imagens", (p.name, pilha.enter_context(p.open("rb")), "image/jpeg"))
                         for p in frames]
+            # o nome da pasta e o id do avistamento; a API usa como nome da pasta no S3,
+            # entao um reenvio sobrescreve o mesmo avistamento em vez de duplicar
             resp = requests.post(API_URL, files=arquivos, timeout=TIMEOUT_ENVIO_S,
-                                 data={"camera_id": CAMERA_ID, "metadata": metadata})
+                                 data={"camera_id": CAMERA_ID, "id_avistamento": pasta.name,
+                                       "metadata": metadata})
     except requests.RequestException as exc:
         print(f"  [envio] {pasta.name}: sem conexao com a API ({exc.__class__.__name__}); "
               f"nova tentativa em {INTERVALO_RETENTATIVA_S}s")
