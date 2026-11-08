@@ -55,7 +55,7 @@ Endpoints:
     se pelo menos MIN_FRAMES_ARARA frames tiverem deteccao (ou todos, se vierem
     menos frames que isso). Grava no S3:
         trusted: avistamentos/<camera>/<data>/<id>/frame_001.jpg ... + metadata.json
-        client:  avistamentos/<camera>/<data>/<id>/frame_001_det.jpg ... + resultado.json
+        client:  frames detectados em .../frame_001_det.jpg + resultado.json
 
     Resposta 200:
     {
@@ -434,21 +434,24 @@ def avistamento(
         if len(resultados) != len(entradas):
             raise HTTPException(status_code=500, detail="Falha ao processar as imagens do avistamento.")
 
-        # ---- sobe os frames anotados (client) e monta o resultado por frame ----
+        # ---- sobe somente frames com deteccao (client) e monta o resultado ----
         frames: list[ResultadoFrame] = []
         try:
             for i, (img, entrada, r) in enumerate(zip(imagens, entradas, resultados), 1):
-                # o Ultralytics sempre salva a imagem processada em .jpg
-                arquivo_saida = Path(r.save_dir) / f"{entrada.stem}.jpg"
-                if not arquivo_saida.exists():
-                    raise HTTPException(status_code=500,
-                                        detail=f"Imagem processada nao encontrada: {arquivo_saida.name}")
-                key = f"{prefixo}/{entrada.stem}_det.jpg"
-                s3_client.upload_file(str(arquivo_saida), S3_BUCKET_NAME, key)
                 confs = sorted((round(float(c), 4) for c in r.boxes.conf.tolist()), reverse=True)
+                url_s3 = ""
+                if confs:
+                    # o Ultralytics sempre salva a imagem processada em .jpg
+                    arquivo_saida = Path(r.save_dir) / f"{entrada.stem}.jpg"
+                    if not arquivo_saida.exists():
+                        raise HTTPException(status_code=500,
+                                            detail=f"Imagem processada nao encontrada: {arquivo_saida.name}")
+                    key = f"{prefixo}/{entrada.stem}_det.jpg"
+                    s3_client.upload_file(str(arquivo_saida), S3_BUCKET_NAME, key)
+                    url_s3 = montar_url_publica(key)
                 frames.append(ResultadoFrame(
                     indice=i, arquivo_enviado=img.filename or entrada.name,
-                    arara_presente=bool(confs), confiancas=confs, url_s3=montar_url_publica(key),
+                    arara_presente=bool(confs), confiancas=confs, url_s3=url_s3,
                 ))
         except HTTPException:
             raise
