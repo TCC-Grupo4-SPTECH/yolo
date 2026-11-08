@@ -11,13 +11,36 @@ imagem processada.
 Uso:
     uvicorn api:app --reload
 
-Endpoint:
+Endpoints:
     POST /detectar   (multipart/form-data, campo "imagem")
 
     Resposta 200:
     {
         "arara_presente": true,
         "url_s3": "https://ai-pipeline-project-s3-client.s3.amazonaws.com/<arquivo>"
+    }
+
+    POST /avistamento   (multipart/form-data)
+        imagens:   varios arquivos no mesmo campo (frames de UM avistamento)
+        camera_id: opcional, padrao "cam01" (letras, numeros, "-" e "_")
+        metadata:  opcional, JSON em texto enviado pela borda (inicio, fim, ...)
+
+    Roda o modelo em todos os frames e decide pelo avistamento inteiro: e arara
+    se pelo menos MIN_FRAMES_ARARA frames tiverem deteccao (ou todos, se vierem
+    menos frames que isso). Grava no S3:
+        trusted: avistamentos/<camera>/<data>/<id>/frame_001.jpg ... + metadata.json
+        client:  avistamentos/<camera>/<data>/<id>/frame_001_det.jpg ... + resultado.json
+
+    Resposta 200:
+    {
+        "id_avistamento": "<id>",
+        "arara_presente": true,
+        "frames_total": 12,
+        "frames_com_arara": 5,
+        "conf_maxima": 0.87,
+        "url_resultado": "https://.../resultado.json",
+        "frames": [{"indice": 1, "arquivo_enviado": "f1.jpg", "arara_presente": true,
+                    "confiancas": [0.87], "url_s3": "https://..."}, ...]
     }
 
 Pre-requisitos:
@@ -27,13 +50,16 @@ Pre-requisitos:
 """
 from __future__ import annotations
 
+import json
+import re
 import tempfile
 import uuid
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 
 import boto3
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from ultralytics import YOLO
@@ -45,15 +71,38 @@ S3_BUCKET_NAME = "ai-pipeline-macaw-project-s3-client"
 S3_TRUSTED_BUCKET_NAME = "ai-pipeline-macaw-project-s3-trusted"
 EXTENSOES_VALIDAS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 ORIGENS_PERMITIDAS = ["http://107.21.219.249/", "http://localhost:4200"]
+# /avistamento
+MAX_FRAMES_AVISTAMENTO = 30   # limite de imagens por requisicao (a borda envia 10-20)
+MIN_FRAMES_ARARA = 2          # frames com deteccao para o avistamento contar como arara
+PREFIXO_AVISTAMENTOS = "avistamentos"
 # ------------------------------------------------------------------
 
 modelo: YOLO | None = None
 s3_client = boto3.client("s3")
+_CAMERA_ID_VALIDO = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 
 class ResultadoDeteccao(BaseModel):
     arara_presente: bool
     url_s3: str
+
+
+class ResultadoFrame(BaseModel):
+    indice: int
+    arquivo_enviado: str
+    arara_presente: bool
+    confiancas: list[float]
+    url_s3: str
+
+
+class ResultadoAvistamento(BaseModel):
+    id_avistamento: str
+    arara_presente: bool
+    frames_total: int
+    frames_com_arara: int
+    conf_maxima: float
+    url_resultado: str
+    frames: list[ResultadoFrame]
 
 
 def achar_melhor_pt() -> Path | None:
@@ -129,3 +178,117 @@ def detectar(imagem: UploadFile = File(...)) -> ResultadoDeteccao:
             raise HTTPException(status_code=502, detail=f"Falha ao enviar imagem para o S3: {exc}") from exc
 
     return ResultadoDeteccao(arara_presente=arara_presente, url_s3=montar_url_publica(s3_key))
+
+
+def _enviar_json(bucket: str, key: str, dados) -> None:
+    s3_client.put_object(Bucket=bucket, Key=key, ContentType="application/json",
+                         Body=json.dumps(dados, ensure_ascii=False, indent=2).encode("utf-8"))
+
+
+@app.post("/avistamento", response_model=ResultadoAvistamento)
+def avistamento(
+    imagens: list[UploadFile] = File(...),
+    camera_id: str = Form("cam01"),
+    metadata: str | None = Form(None),
+) -> ResultadoAvistamento:
+    # ---- validacoes (antes de gravar qualquer coisa no S3) ----
+    if not imagens:
+        raise HTTPException(status_code=400, detail="Envie pelo menos uma imagem no campo 'imagens'.")
+    if len(imagens) > MAX_FRAMES_AVISTAMENTO:
+        raise HTTPException(status_code=400,
+                            detail=f"Maximo de {MAX_FRAMES_AVISTAMENTO} imagens por avistamento "
+                                   f"(recebidas: {len(imagens)}).")
+    if not _CAMERA_ID_VALIDO.match(camera_id):
+        raise HTTPException(status_code=400,
+                            detail="camera_id invalido: use so letras, numeros, '-' e '_' (ate 64).")
+    sufixos = [Path(img.filename or "").suffix.lower() for img in imagens]
+    invalidas = [img.filename or "(sem nome)" for img, suf in zip(imagens, sufixos)
+                 if suf not in EXTENSOES_VALIDAS]
+    if invalidas:
+        raise HTTPException(status_code=400, detail=f"Extensao nao suportada em: {', '.join(invalidas)}")
+    metadados_borda = None
+    if metadata:
+        try:
+            metadados_borda = json.loads(metadata)
+        except json.JSONDecodeError as exc:
+            raise HTTPException(status_code=400, detail=f"metadata nao e um JSON valido: {exc}") from exc
+
+    id_avistamento = uuid.uuid4().hex
+    recebido_em = datetime.now(timezone.utc)
+    prefixo = f"{PREFIXO_AVISTAMENTOS}/{camera_id}/{recebido_em:%Y-%m-%d}/{id_avistamento}"
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+
+        # ---- salva os frames com nomes padronizados e sobe os originais (trusted) ----
+        entradas: list[Path] = []
+        for i, (img, suf) in enumerate(zip(imagens, sufixos), 1):
+            entrada = tmp_dir / f"frame_{i:03d}{suf}"
+            entrada.write_bytes(img.file.read())
+            entradas.append(entrada)
+        try:
+            for entrada in entradas:
+                s3_client.upload_file(str(entrada), S3_TRUSTED_BUCKET_NAME, f"{prefixo}/{entrada.name}")
+            if metadados_borda is not None:
+                _enviar_json(S3_TRUSTED_BUCKET_NAME, f"{prefixo}/metadata.json", metadados_borda)
+        except Exception as exc:
+            raise HTTPException(status_code=502,
+                                detail=f"Falha ao enviar os frames originais para o S3: {exc}") from exc
+
+        # ---- deteccao com o modelo especializado (todos os frames de uma vez) ----
+        resultados = modelo.predict(
+            source=[str(p) for p in entradas], conf=CONF, iou=IOU, save=True,
+            project=str(tmp_dir), name="saida", exist_ok=True, verbose=False,
+        )
+        if len(resultados) != len(entradas):
+            raise HTTPException(status_code=500, detail="Falha ao processar as imagens do avistamento.")
+
+        # ---- sobe os frames anotados (client) e monta o resultado por frame ----
+        frames: list[ResultadoFrame] = []
+        try:
+            for i, (img, entrada, r) in enumerate(zip(imagens, entradas, resultados), 1):
+                # o Ultralytics sempre salva a imagem processada em .jpg
+                arquivo_saida = Path(r.save_dir) / f"{entrada.stem}.jpg"
+                if not arquivo_saida.exists():
+                    raise HTTPException(status_code=500,
+                                        detail=f"Imagem processada nao encontrada: {arquivo_saida.name}")
+                key = f"{prefixo}/{entrada.stem}_det.jpg"
+                s3_client.upload_file(str(arquivo_saida), S3_BUCKET_NAME, key)
+                confs = sorted((round(float(c), 4) for c in r.boxes.conf.tolist()), reverse=True)
+                frames.append(ResultadoFrame(
+                    indice=i, arquivo_enviado=img.filename or entrada.name,
+                    arara_presente=bool(confs), confiancas=confs, url_s3=montar_url_publica(key),
+                ))
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=502,
+                                detail=f"Falha ao enviar os frames processados para o S3: {exc}") from exc
+
+    # ---- decisao pelo avistamento inteiro ----
+    frames_com_arara = sum(f.arara_presente for f in frames)
+    minimo = min(MIN_FRAMES_ARARA, len(frames))   # com 1 frame so, vale a deteccao dele
+    conf_maxima = max((f.confiancas[0] for f in frames if f.confiancas), default=0.0)
+
+    key_resultado = f"{prefixo}/resultado.json"
+    resultado = ResultadoAvistamento(
+        id_avistamento=id_avistamento,
+        arara_presente=frames_com_arara >= minimo,
+        frames_total=len(frames),
+        frames_com_arara=frames_com_arara,
+        conf_maxima=conf_maxima,
+        url_resultado=montar_url_publica(key_resultado),
+        frames=frames,
+    )
+    try:
+        _enviar_json(S3_BUCKET_NAME, key_resultado, {
+            **resultado.model_dump(),
+            "camera_id": camera_id,
+            "recebido_em": recebido_em.isoformat(),
+            "regra": {"conf": CONF, "iou": IOU, "min_frames_arara": minimo},
+            "metadata_borda": metadados_borda,
+        })
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Falha ao enviar resultado.json para o S3: {exc}") from exc
+
+    return resultado
