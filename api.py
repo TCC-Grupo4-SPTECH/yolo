@@ -15,6 +15,7 @@ Endpoints:
     POST /detectar   (multipart/form-data, campo "imagem")
     GET  /listagem-cameras
     GET  /listagem-datas/{camera_id}
+    GET  /listagem-imagens/{camera_id}/{data}
 
     Resposta 200:
     {
@@ -23,7 +24,15 @@ Endpoints:
 
     GET /listagem-datas/{camera_id} retorna as datas disponíveis para a câmera:
     {
-        "datas": ["2026-11-08", "2026-11-09"]
+        "datas": [
+            {"data": "2026-11-08", "avistamentos": ["id_1", "id_2"]},
+            {"data": "2026-11-09", "avistamentos": ["id_3"]}
+        ]
+    }
+
+    GET /listagem-imagens/{camera_id}/{data} retorna URLs de imagens:
+    {
+        "urls": ["https://.../avistamentos/cam01/2026-11-08/.../frame_001_det.jpg"]
     }
 
     Resposta 200:
@@ -126,8 +135,17 @@ class ResultadoListagemCameras(BaseModel):
     cameras: list[str]
 
 
+class DataComAvistamentos(BaseModel):
+    data: str
+    avistamentos: list[str]
+
+
 class ResultadoListagemDatas(BaseModel):
-    datas: list[str]
+    datas: list[DataComAvistamentos]
+
+
+class ResultadoListagemImagens(BaseModel):
+    urls: list[str]
 
 
 def achar_melhor_pt() -> Path | None:
@@ -239,23 +257,47 @@ def listagem_datas(camera_id: str) -> ResultadoListagemDatas:
     prefixo = f"{PREFIXO_AVISTAMENTOS}/{camera_id}/"
     try:
         paginador = s3_client.get_paginator("list_objects_v2")
-        paginas = paginador.paginate(
+        paginas_datas = paginador.paginate(
             Bucket=S3_BUCKET_NAME,
             Prefix=prefixo,
             Delimiter="/",
         )
-        datas = set()
-        for pagina in paginas:
+        datas_com_avistamentos = []
+        for pagina in paginas_datas:
             for item in pagina.get("CommonPrefixes", []):
                 prefixo_data = item.get("Prefix", "")
-                if prefixo_data.startswith(prefixo):
-                    nome_data = prefixo_data[len(prefixo):].rstrip("/")
-                    if _eh_data_iso(nome_data):
-                        datas.add(nome_data)
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Falha ao listar datas da câmera no S3: {exc}") from exc
+                if not prefixo_data.startswith(prefixo):
+                    continue
+                nome_data = prefixo_data[len(prefixo):].rstrip("/")
+                if not _eh_data_iso(nome_data):
+                    continue
 
-    return ResultadoListagemDatas(datas=sorted(datas))
+                paginas_avistamentos = paginador.paginate(
+                    Bucket=S3_BUCKET_NAME,
+                    Prefix=prefixo_data,
+                    Delimiter="/",
+                )
+                avistamentos = set()
+                for pagina_avistamentos in paginas_avistamentos:
+                    for item_avistamento in pagina_avistamentos.get("CommonPrefixes", []):
+                        prefixo_avistamento = item_avistamento.get("Prefix", "")
+                        if prefixo_avistamento.startswith(prefixo_data):
+                            id_avistamento = prefixo_avistamento[len(prefixo_data):].rstrip("/")
+                            if id_avistamento:
+                                avistamentos.add(id_avistamento)
+                datas_com_avistamentos.append({
+                    "data": nome_data,
+                    "avistamentos": sorted(avistamentos),
+                })
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Falha ao listar datas e avistamentos da câmera no S3: {exc}",
+        ) from exc
+
+    return ResultadoListagemDatas(
+        datas=sorted(datas_com_avistamentos, key=lambda item: item["data"]),
+    )
 
 
 def _eh_data_iso(valor: str) -> bool:
@@ -263,6 +305,41 @@ def _eh_data_iso(valor: str) -> bool:
         return date.fromisoformat(valor).isoformat() == valor
     except ValueError:
         return False
+
+
+@app.get(
+    "/listagem-imagens/{camera_id}/{data}",
+    response_model=ResultadoListagemImagens,
+)
+def listagem_imagens(camera_id: str, data: str) -> ResultadoListagemImagens:
+    if not _ID_VALIDO.fullmatch(camera_id):
+        raise HTTPException(
+            status_code=400,
+            detail="camera_id invalido: use so letras, numeros, '-' e '_' (ate 64).",
+        )
+    if not _eh_data_iso(data):
+        raise HTTPException(status_code=400, detail="data invalida: use o formato YYYY-MM-DD.")
+
+    prefixo = f"{PREFIXO_AVISTAMENTOS}/{camera_id}/{data}/"
+    try:
+        paginador = s3_client.get_paginator("list_objects_v2")
+        paginas = paginador.paginate(Bucket=S3_BUCKET_NAME, Prefix=prefixo)
+        chaves_imagens = {
+            objeto["Key"]
+            for pagina in paginas
+            for objeto in pagina.get("Contents", [])
+            if objeto.get("Key", "").startswith(prefixo)
+            and Path(objeto["Key"]).suffix.lower() in EXTENSOES_VALIDAS
+        }
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Falha ao listar imagens da câmera no S3: {exc}",
+        ) from exc
+
+    return ResultadoListagemImagens(urls=[
+        montar_url_publica(chave) for chave in sorted(chaves_imagens)
+    ])
 
 
 def _enviar_json(bucket: str, key: str, dados) -> None:
