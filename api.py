@@ -14,10 +14,16 @@ Uso:
 Endpoints:
     POST /detectar   (multipart/form-data, campo "imagem")
     GET  /listagem-cameras
+    GET  /listagem-datas/{camera_id}
 
     Resposta 200:
     {
         "cameras": ["cam01", "cam02"]
+    }
+
+    GET /listagem-datas/{camera_id} retorna as datas disponíveis para a câmera:
+    {
+        "datas": ["2026-11-08", "2026-11-09"]
     }
 
     Resposta 200:
@@ -66,7 +72,7 @@ import re
 import tempfile
 import uuid
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 import boto3
@@ -118,6 +124,10 @@ class ResultadoAvistamento(BaseModel):
 
 class ResultadoListagemCameras(BaseModel):
     cameras: list[str]
+
+
+class ResultadoListagemDatas(BaseModel):
+    datas: list[str]
 
 
 def achar_melhor_pt() -> Path | None:
@@ -216,6 +226,43 @@ def listagem_cameras() -> ResultadoListagemCameras:
         raise HTTPException(status_code=502, detail=f"Falha ao listar câmeras no S3: {exc}") from exc
 
     return ResultadoListagemCameras(cameras=sorted(cameras))
+
+
+@app.get("/listagem-datas/{camera_id}", response_model=ResultadoListagemDatas)
+def listagem_datas(camera_id: str) -> ResultadoListagemDatas:
+    if not _ID_VALIDO.fullmatch(camera_id):
+        raise HTTPException(
+            status_code=400,
+            detail="camera_id invalido: use so letras, numeros, '-' e '_' (ate 64).",
+        )
+
+    prefixo = f"{PREFIXO_AVISTAMENTOS}/{camera_id}/"
+    try:
+        paginador = s3_client.get_paginator("list_objects_v2")
+        paginas = paginador.paginate(
+            Bucket=S3_BUCKET_NAME,
+            Prefix=prefixo,
+            Delimiter="/",
+        )
+        datas = set()
+        for pagina in paginas:
+            for item in pagina.get("CommonPrefixes", []):
+                prefixo_data = item.get("Prefix", "")
+                if prefixo_data.startswith(prefixo):
+                    nome_data = prefixo_data[len(prefixo):].rstrip("/")
+                    if _eh_data_iso(nome_data):
+                        datas.add(nome_data)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Falha ao listar datas da câmera no S3: {exc}") from exc
+
+    return ResultadoListagemDatas(datas=sorted(datas))
+
+
+def _eh_data_iso(valor: str) -> bool:
+    try:
+        return date.fromisoformat(valor).isoformat() == valor
+    except ValueError:
+        return False
 
 
 def _enviar_json(bucket: str, key: str, dados) -> None:
