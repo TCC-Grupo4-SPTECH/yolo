@@ -2,36 +2,83 @@
 """
 10_webcam_passaros.py
 =====================
-Simula a camera de BORDA (IoT edge): le a webcam do notebook continuamente e roda
-o YOLO26n generico (pre-treinado no COCO) a cada N frames, procurando somente a
-classe "bird" (passaro). Os frames intermediarios sao lidos (para nao acumular
-imagens atrasadas no buffer da camera) mas nao passam pelo modelo.
+Simula a camera de BORDA (IoT edge): le a webcam (ou um video) continuamente, roda
+o YOLO26n generico (pre-treinado no COCO) a cada N frames procurando so a classe
+"bird" e AGRUPA os frames por AVISTAMENTO (uma visita da ave). Os frames
+intermediarios sao lidos (para nao acumular imagens atrasadas no buffer da
+camera) mas nao passam pelo modelo. Detalhes em anotacoes_tecnicas.md, secao 8.
 
-Na janela aparecem as caixas da ultima deteccao, o FPS da camera, o tempo de
-inferencia e um aviso quando ha passaro na cena.
+Maquina de estados (avaliada a cada analise do YOLO):
+  OCIOSO     -> ATIVO       passaro em K_ANALISES_INICIO analises SEGUIDAS
+  ATIVO      -> ENCERRANDO  uma analise sem passaro
+  ENCERRANDO -> ATIVO       o passaro volta antes de SEGUNDOS_SEM_PASSARO
+  ENCERRANDO -> OCIOSO      SEGUNDOS_SEM_PASSARO sem passaro -> fecha o avistamento
+  ATIVO/ENCERRANDO por mais de DURACAO_MAXIMA_S -> fecha e abre a "parte 2" da
+  mesma visita (mesmo visita_id)
+
+Durante o avistamento, os frames com passaro sao gravados em disco (nao em
+memoria). Ao fechar, ficam no maximo MAX_FRAMES_POR_AVISTAMENTO: o avistamento
+e dividido em trechos de tempo iguais e fica o frame de maior confianca de cada
+trecho. O resultado vai para
+    avistamentos/pendentes/<id>/frame_001.jpg ... + metadata.json
+
+Envio para a nuvem (opcional): se API_URL estiver preenchida, uma thread envia
+cada pasta de pendentes/ para POST /avistamento do api.py, sem travar a camera.
+    200          -> pasta vai para avistamentos/enviados/   (+ resultado_api.json)
+    erro 4xx     -> pasta vai para avistamentos/rejeitados/ (+ erro_api.txt)
+    sem conexao
+    ou erro 5xx  -> fica em pendentes/ e e reenviada a cada INTERVALO_RETENTATIVA_S
 
     python 10_webcam_passaros.py
 
-Teclas:  q ou ESC -> sair
+Teclas:  q ou ESC -> sair (o avistamento em andamento e fechado e salvo)
 """
 
 from __future__ import annotations
+import json
+import shutil
+import threading
 import time
+import uuid
+from contextlib import ExitStack
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import cv2
+import requests
 import torch
 from ultralytics import YOLO
 
 # ------------------------------------------------------------------
 MODELO = Path("weights/yolo26n.pt")   # se nao existir, o Ultralytics baixa "yolo26n.pt"
 CAMERA = 0              # 0 = webcam do notebook. Tambem aceita "video.mp4" ou "rtsp://..."
+CAMERA_ID = "cam01"     # identifica a camera no S3 (letras, numeros, "-" e "_")
 ANALISAR_A_CADA = 5     # roda o YOLO 1 vez a cada 5 frames lidos
 CONF = 0.25             # baixo de proposito: na borda e melhor sobrar do que perder ave
 IMGSZ = 640
 CLASSE_BIRD_COCO = 14   # indice de "bird" no COCO
 JANELA = "Camera de borda - deteccao de passaros (q para sair)"
+
+# avistamentos
+K_ANALISES_INICIO = 3           # analises seguidas com passaro para abrir um avistamento
+SEGUNDOS_SEM_PASSARO = 5.0      # X: tempo sem passaro para fechar o avistamento
+DURACAO_MAXIMA_S = 60.0         # avistamentos mais longos sao divididos em partes
+MAX_FRAMES_POR_AVISTAMENTO = 15 # frames enviados por avistamento (api.py aceita ate 30)
+PASTA_AVISTAMENTOS = Path("avistamentos")
+
+# envio para a nuvem
+API_URL: str | None = None      # ex.: "http://localhost:8000/avistamento". None = nao envia
+INTERVALO_RETENTATIVA_S = 30    # de quanto em quanto tempo tenta reenviar os pendentes
+TIMEOUT_ENVIO_S = 120
 # ------------------------------------------------------------------
+
+EM_ANDAMENTO = PASTA_AVISTAMENTOS / "_em_andamento"
+PENDENTES = PASTA_AVISTAMENTOS / "pendentes"
+ENVIADOS = PASTA_AVISTAMENTOS / "enviados"
+REJEITADOS = PASTA_AVISTAMENTOS / "rejeitados"
+
+OCIOSO, ATIVO, ENCERRANDO = "OCIOSO", "ATIVO", "ENCERRANDO"
 
 
 def abrir_camera(fonte):
@@ -43,7 +90,204 @@ def abrir_camera(fonte):
     return cv2.VideoCapture(fonte)
 
 
-def desenhar(frame, caixas, passaro_na_cena, fps_cam, ms_inferencia):
+def criar_relogio(cap, fonte):
+    """Relogio em segundos usado pela maquina de estados.
+    Arquivo de video: usa o tempo DO VIDEO (o arquivo e lido mais rapido que o tempo
+    real, entao o relogio de parede deixaria os avistamentos curtos demais).
+    Webcam / stream: usa o relogio do computador."""
+    eh_arquivo = isinstance(fonte, str) and not fonte.lower().startswith(("rtsp://", "http://", "https://"))
+    if eh_arquivo:
+        return lambda: cap.get(cv2.CAP_PROP_POS_MSEC) / 1000.0
+    t0 = time.perf_counter()
+    return lambda: time.perf_counter() - t0
+
+
+def agora_iso(dt: datetime | None = None) -> str:
+    return (dt or datetime.now()).astimezone().isoformat(timespec="seconds")
+
+
+def mover_pasta(pasta: Path, destino: Path) -> Path:
+    destino.mkdir(parents=True, exist_ok=True)
+    return pasta.replace(destino / pasta.name)
+
+
+# ------------------------------------------------------------------
+# Avistamento
+# ------------------------------------------------------------------
+@dataclass
+class Avistamento:
+    id: str
+    visita_id: str
+    parte: int
+    t_inicio: float            # relogio da fonte
+    inicio: str                # data/hora ISO
+    t_ultimo_passaro: float
+    pasta: Path
+    frames: list[tuple[float, float, Path]] = field(default_factory=list)  # (t, conf, arquivo)
+    analises_com_passaro: int = 0
+
+    @classmethod
+    def abrir(cls, t_inicio: float, t_atual: float, visita_id: str | None = None, parte: int = 1):
+        agora = datetime.now()
+        id_ = f"{agora:%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:6]}"
+        pasta = EM_ANDAMENTO / id_
+        pasta.mkdir(parents=True, exist_ok=True)
+        inicio = agora - timedelta(seconds=max(t_atual - t_inicio, 0.0))
+        return cls(id_, visita_id or id_, parte, t_inicio, agora_iso(inicio), t_inicio, pasta)
+
+    def registrar(self, t: float, conf: float, frame) -> None:
+        """Grava o frame ORIGINAL (sem caixas) em disco e guarda so o caminho."""
+        arquivo = self.pasta / f"c_{len(self.frames):05d}.jpg"
+        cv2.imwrite(str(arquivo), frame, [cv2.IMWRITE_JPEG_QUALITY, 90])
+        self.frames.append((t, conf, arquivo))
+        self.t_ultimo_passaro = t
+        self.analises_com_passaro += 1
+
+
+def selecionar_frames(frames, n):
+    """Ate n frames: divide o avistamento em n trechos de tempo iguais e pega o frame
+    de MAIOR confianca de cada trecho (cobre comeco, meio e fim sem amontoar frames
+    quase iguais quando a confianca empata). Trechos vazios (ave escondida) sao
+    completados com os frames de maior confianca que sobraram. Ordem cronologica."""
+    if len(frames) <= n:
+        return list(frames)
+    t0, t1 = frames[0][0], frames[-1][0]
+    largura = (t1 - t0) / n or 1.0
+    melhor_por_trecho: dict[int, tuple[float, float, Path]] = {}
+    for f in frames:
+        trecho = min(int((f[0] - t0) / largura), n - 1)
+        if trecho not in melhor_por_trecho or f[1] > melhor_por_trecho[trecho][1]:
+            melhor_por_trecho[trecho] = f
+    escolhidos = list(melhor_por_trecho.values())
+    if len(escolhidos) < n:
+        usados = {f[2] for f in escolhidos}
+        sobra = sorted((f for f in frames if f[2] not in usados), key=lambda f: f[1], reverse=True)
+        escolhidos += sobra[:n - len(escolhidos)]
+    return sorted(escolhidos, key=lambda f: f[0])
+
+
+def fechar_avistamento(av: Avistamento, motivo: str) -> int:
+    """Seleciona os frames, grava o metadata.json e move a pasta para pendentes/.
+    Devolve quantos frames ficaram para envio (0 = avistamento descartado)."""
+    if not av.frames:
+        shutil.rmtree(av.pasta, ignore_errors=True)
+        return 0
+
+    selecionados = selecionar_frames(av.frames, MAX_FRAMES_POR_AVISTAMENTO)
+    manter = {f[2] for f in selecionados}
+    for _, _, arquivo in av.frames:
+        if arquivo not in manter:
+            arquivo.unlink(missing_ok=True)
+
+    info_frames = []
+    for i, (t, conf, arquivo) in enumerate(selecionados, 1):
+        novo = arquivo.with_name(f"frame_{i:03d}.jpg")
+        arquivo.rename(novo)
+        info_frames.append({"arquivo": novo.name,
+                            "t_desde_inicio_s": round(t - av.t_inicio, 2),
+                            "conf_borda": round(conf, 4)})
+
+    metadata = {
+        "id_borda": av.id,
+        "visita_id": av.visita_id,
+        "parte": av.parte,
+        "camera_id": CAMERA_ID,
+        "inicio": av.inicio,
+        "fechado_em": agora_iso(),
+        "duracao_s": round(av.t_ultimo_passaro - av.t_inicio, 2),  # 1a ate ultima deteccao
+        "motivo_fim": motivo,
+        "analises_com_passaro": av.analises_com_passaro,
+        "frames_enviados": info_frames,
+        "config_borda": {
+            "modelo": MODELO.name, "conf": CONF, "imgsz": IMGSZ,
+            "analisar_a_cada": ANALISAR_A_CADA,
+            "k_analises_inicio": K_ANALISES_INICIO,
+            "segundos_sem_passaro": SEGUNDOS_SEM_PASSARO,
+            "duracao_maxima_s": DURACAO_MAXIMA_S,
+        },
+    }
+    (av.pasta / "metadata.json").write_text(json.dumps(metadata, ensure_ascii=False, indent=2),
+                                            encoding="utf-8")
+    # a pasta so aparece em pendentes/ quando esta completa (o envio nunca pega pela metade)
+    mover_pasta(av.pasta, PENDENTES)
+    print(f"[{time.strftime('%H:%M:%S')}] avistamento {av.id} FECHADO ({motivo}): "
+          f"{metadata['duracao_s']:.1f}s, {av.analises_com_passaro} analises com passaro, "
+          f"{len(info_frames)} frames salvos em {PENDENTES / av.id}")
+    return len(info_frames)
+
+
+# ------------------------------------------------------------------
+# Envio para a API (thread separada, para nao travar a camera)
+# ------------------------------------------------------------------
+def enviar_avistamento(pasta: Path) -> bool:
+    """Envia uma pasta de pendentes/. True = pode seguir para a proxima;
+    False = API fora do ar / erro do servidor (tenta tudo de novo depois)."""
+    metadata = (pasta / "metadata.json").read_text(encoding="utf-8")
+    frames = sorted(pasta.glob("frame_*.jpg"))
+    try:
+        with ExitStack() as pilha:
+            arquivos = [("imagens", (p.name, pilha.enter_context(p.open("rb")), "image/jpeg"))
+                        for p in frames]
+            resp = requests.post(API_URL, files=arquivos, timeout=TIMEOUT_ENVIO_S,
+                                 data={"camera_id": CAMERA_ID, "metadata": metadata})
+    except requests.RequestException as exc:
+        print(f"  [envio] {pasta.name}: sem conexao com a API ({exc.__class__.__name__}); "
+              f"nova tentativa em {INTERVALO_RETENTATIVA_S}s")
+        return False
+
+    if resp.status_code == 200:
+        dados = resp.json()
+        (pasta / "resultado_api.json").write_text(json.dumps(dados, ensure_ascii=False, indent=2),
+                                                  encoding="utf-8")
+        mover_pasta(pasta, ENVIADOS)
+        veredito = "E ARARA-AZUL" if dados.get("arara_presente") else "nao e arara"
+        print(f"  [envio] {pasta.name}: {veredito} "
+              f"({dados.get('frames_com_arara')}/{dados.get('frames_total')} frames, "
+              f"conf max {dados.get('conf_maxima', 0):.2f})")
+        return True
+    if 400 <= resp.status_code < 500:
+        # erro do pedido: reenviar nao resolve -> separa para analise manual
+        (pasta / "erro_api.txt").write_text(f"{resp.status_code}\n{resp.text}", encoding="utf-8")
+        mover_pasta(pasta, REJEITADOS)
+        print(f"  [envio] {pasta.name}: REJEITADO pela API ({resp.status_code}); veja {REJEITADOS}")
+        return True
+    print(f"  [envio] {pasta.name}: erro {resp.status_code} na API; "
+          f"nova tentativa em {INTERVALO_RETENTATIVA_S}s")
+    return False
+
+
+class Enviador(threading.Thread):
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.acordar = threading.Event()
+        self.parar = threading.Event()
+
+    def run(self):
+        while True:
+            self.enviar_pendentes()
+            if self.parar.is_set():
+                return
+            self.acordar.wait(INTERVALO_RETENTATIVA_S)
+            self.acordar.clear()
+
+    def enviar_pendentes(self):
+        if not PENDENTES.exists():
+            return
+        for pasta in sorted(p for p in PENDENTES.iterdir() if p.is_dir()):
+            if not enviar_avistamento(pasta):
+                return
+
+    def encerrar(self, timeout: float = 30.0):
+        """Faz uma ultima tentativa de envio e espera ate `timeout` segundos."""
+        self.parar.set()
+        self.acordar.set()
+        self.join(timeout)
+
+
+# ------------------------------------------------------------------
+# Tela
+# ------------------------------------------------------------------
+def desenhar(frame, caixas, passaro_na_cena, estado, av, t, fps_cam, ms_inferencia):
     for (x1, y1, x2, y2, conf) in caixas:
         cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 200, 0), 2)
         cv2.putText(frame, f"bird {conf:.2f}", (x1, max(20, y1 - 8)),
@@ -52,26 +296,63 @@ def desenhar(frame, caixas, passaro_na_cena, fps_cam, ms_inferencia):
     status = "PASSARO DETECTADO" if passaro_na_cena else "sem passaro"
     cor = (0, 200, 0) if passaro_na_cena else (180, 180, 180)
     cv2.putText(frame, status, (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.8, cor, 2)
+
+    if av is None:
+        txt, cor = "sem avistamento", (180, 180, 180)
+    elif estado == ATIVO:
+        txt = f"AVISTAMENTO {av.id[-6:]} | {t - av.t_inicio:.0f}s | {len(av.frames)} frames"
+        cor = (0, 200, 0)
+    else:
+        resta = max(SEGUNDOS_SEM_PASSARO - (t - av.t_ultimo_passaro), 0.0)
+        txt, cor = f"ENCERRANDO {av.id[-6:]} em {resta:.1f}s", (0, 165, 255)
+    cv2.putText(frame, txt, (10, 60), cv2.FONT_HERSHEY_SIMPLEX, 0.6, cor, 2)
+
     cv2.putText(frame, f"camera: {fps_cam:.0f} fps | YOLO a cada {ANALISAR_A_CADA} frames"
                        f" | inferencia: {ms_inferencia:.0f} ms",
                 (10, frame.shape[0] - 12), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
 
 
+# ------------------------------------------------------------------
 def main():
     device = 0 if torch.cuda.is_available() else "cpu"
     pesos = str(MODELO) if MODELO.exists() else "yolo26n.pt"
     modelo = YOLO(pesos)
     print(f"Modelo: {pesos} | dispositivo: {'GPU' if device == 0 else 'CPU'}")
 
+    # sobras de uma execucao interrompida (avistamento que nao chegou a fechar)
+    shutil.rmtree(EM_ANDAMENTO, ignore_errors=True)
+    n_pendentes = len([p for p in PENDENTES.iterdir() if p.is_dir()]) if PENDENTES.exists() else 0
+
+    enviador = None
+    if API_URL:
+        enviador = Enviador()
+        enviador.start()
+        print(f"Envio para a nuvem: {API_URL} ({n_pendentes} avistamento(s) pendente(s) da ultima vez)")
+    else:
+        print(f"Envio para a nuvem DESATIVADO (API_URL = None). Avistamentos ficam em {PENDENTES}")
+
     cap = abrir_camera(CAMERA)
     if not cap.isOpened():
         print(f"Nao consegui abrir a camera {CAMERA!r}. Ela esta em uso por outro programa?")
         return
+    relogio = criar_relogio(cap, CAMERA)
 
     n_frame, n_inferencias, n_com_passaro = 0, 0, 0
+    n_avistamentos, n_frames_salvos = 0, 0
     caixas, passaro_na_cena, ms_inferencia = [], False, 0.0
     t_ultimo, fps_cam = time.perf_counter(), 0.0
-    estava_com_passaro = False
+    estado, av = OCIOSO, None
+    pre_avistamento: list[tuple[float, float, object]] = []   # ate K frames antes de confirmar
+    motivo_saida = "fim_da_fonte"
+
+    def fechar(motivo: str) -> None:
+        nonlocal n_avistamentos, n_frames_salvos
+        salvos = fechar_avistamento(av, motivo)
+        if salvos:
+            n_avistamentos += 1
+            n_frames_salvos += salvos
+            if enviador:
+                enviador.acordar.set()
 
     try:
         while True:
@@ -80,6 +361,7 @@ def main():
                 print("Fim do video ou falha ao ler a camera.")
                 break
             n_frame += 1
+            t = relogio()
 
             # FPS da camera (media movel simples)
             agora = time.perf_counter()
@@ -96,34 +378,74 @@ def main():
 
                 caixas = [(*map(int, b.xyxy[0].tolist()), float(b.conf[0])) for b in r.boxes]
                 passaro_na_cena = len(caixas) > 0
+                conf_max = max((c[4] for c in caixas), default=0.0)
+
+                # ---- maquina de estados ----
                 if passaro_na_cena:
                     n_com_passaro += 1
+                    if av is None:
+                        # ainda nao confirmado: precisa de K analises SEGUIDAS
+                        pre_avistamento.append((t, conf_max, frame.copy()))
+                        if len(pre_avistamento) >= K_ANALISES_INICIO:
+                            av = Avistamento.abrir(t_inicio=pre_avistamento[0][0], t_atual=t)
+                            for tp, cp, fp in pre_avistamento:
+                                av.registrar(tp, cp, fp)
+                            pre_avistamento.clear()
+                            estado = ATIVO
+                            print(f"[{time.strftime('%H:%M:%S')}] avistamento {av.id} INICIADO "
+                                  f"(conf: {conf_max:.2f})")
+                    else:
+                        av.registrar(t, conf_max, frame)
+                        estado = ATIVO
+                else:
+                    pre_avistamento.clear()
+                    if av is not None:
+                        estado = ENCERRANDO
 
-                # avisa no terminal so quando o estado muda (evita spam)
-                if passaro_na_cena and not estava_com_passaro:
-                    confs = ", ".join(f"{c[4]:.2f}" for c in caixas)
-                    print(f"[{time.strftime('%H:%M:%S')}] passaro apareceu "
-                          f"({len(caixas)} caixa(s), conf: {confs})")
-                elif not passaro_na_cena and estava_com_passaro:
-                    print(f"[{time.strftime('%H:%M:%S')}] passaro saiu da cena")
-                estava_com_passaro = passaro_na_cena
+                # ---- transicoes por tempo ----
+                if av is not None:
+                    if t - av.t_ultimo_passaro >= SEGUNDOS_SEM_PASSARO:
+                        fechar("sem_passaro")
+                        av, estado = None, OCIOSO
+                    elif t - av.t_inicio >= DURACAO_MAXIMA_S:
+                        anterior = av
+                        fechar("duracao_maxima")
+                        av = Avistamento.abrir(t_inicio=t, t_atual=t, visita_id=anterior.visita_id,
+                                               parte=anterior.parte + 1)
+                        av.t_ultimo_passaro = anterior.t_ultimo_passaro
+                        print(f"[{time.strftime('%H:%M:%S')}] visita {anterior.visita_id} continua: "
+                              f"parte {av.parte} ({av.id})")
 
-            desenhar(frame, caixas, passaro_na_cena, fps_cam, ms_inferencia)
+            desenhar(frame, caixas, passaro_na_cena, estado, av, t, fps_cam, ms_inferencia)
             cv2.imshow(JANELA, frame)
             tecla = cv2.waitKey(1) & 0xFF
             if tecla in (ord("q"), 27):   # q ou ESC
+                motivo_saida = "encerrado_pelo_usuario"
                 break
             if cv2.getWindowProperty(JANELA, cv2.WND_PROP_VISIBLE) < 1:  # fechou no X
+                motivo_saida = "encerrado_pelo_usuario"
                 break
     finally:
         cap.release()
         cv2.destroyAllWindows()
+        if av is not None:
+            fechar(motivo_saida)
+        if enviador:
+            print("Aguardando os ultimos envios (ate 30 s)...")
+            enviador.encerrar()
 
     print("\n==== RESUMO DA SESSAO ====")
-    print(f"Frames lidos:               {n_frame}")
-    print(f"Frames analisados pelo YOLO: {n_inferencias} "
+    print(f"Frames lidos:                 {n_frame}")
+    print(f"Frames analisados pelo YOLO:  {n_inferencias} "
           f"({100 * n_inferencias / max(n_frame, 1):.0f}% dos frames)")
-    print(f"Analises com passaro:        {n_com_passaro}")
+    print(f"Analises com passaro:         {n_com_passaro}")
+    print(f"Avistamentos fechados:        {n_avistamentos}")
+    print(f"Frames guardados p/ a nuvem:  {n_frames_salvos} "
+          f"({100 * n_frames_salvos / max(n_frame, 1):.1f}% dos frames lidos)")
+    if PENDENTES.exists():
+        restantes = len([p for p in PENDENTES.iterdir() if p.is_dir()])
+        if restantes:
+            print(f"Ainda pendentes de envio:     {restantes} (em {PENDENTES})")
 
 
 if __name__ == "__main__":
