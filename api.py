@@ -15,7 +15,7 @@ Endpoints:
     POST /detectar   (multipart/form-data, campo "imagem")
     GET  /listagem-cameras
     GET  /listagem-datas/{camera_id}
-    GET  /listagem-imagens/{camera_id}/{data}
+    GET  /listagem-imagens/{camera_id}/{data}/{id_avistamento}
 
     Resposta 200:
     {
@@ -30,9 +30,9 @@ Endpoints:
         ]
     }
 
-    GET /listagem-imagens/{camera_id}/{data} retorna URLs de imagens:
+    GET /listagem-imagens/{camera_id}/{data}/{id_avistamento} retorna URLs de imagens:
     {
-        "urls": ["https://.../avistamentos/cam01/2026-11-08/.../frame_001_det.jpg"]
+        "urls": ["https://.../avistamentos/cam01/2026-11-08/id_1/frame_001_det.jpg"]
     }
 
     Resposta 200:
@@ -308,19 +308,28 @@ def _eh_data_iso(valor: str) -> bool:
 
 
 @app.get(
-    "/listagem-imagens/{camera_id}/{data}",
+    "/listagem-imagens/{camera_id}/{data}/{id_avistamento}",
     response_model=ResultadoListagemImagens,
 )
-def listagem_imagens(camera_id: str, data: str) -> ResultadoListagemImagens:
+def listagem_imagens(
+    camera_id: str,
+    data: str,
+    id_avistamento: str,
+) -> ResultadoListagemImagens:
     if not _ID_VALIDO.fullmatch(camera_id):
         raise HTTPException(
             status_code=400,
             detail="camera_id invalido: use so letras, numeros, '-' e '_' (ate 64).",
         )
+    if not _ID_VALIDO.fullmatch(id_avistamento):
+        raise HTTPException(
+            status_code=400,
+            detail="id_avistamento invalido: use so letras, numeros, '-' e '_' (ate 64).",
+        )
     if not _eh_data_iso(data):
         raise HTTPException(status_code=400, detail="data invalida: use o formato YYYY-MM-DD.")
 
-    prefixo = f"{PREFIXO_AVISTAMENTOS}/{camera_id}/{data}/"
+    prefixo = f"{PREFIXO_AVISTAMENTOS}/{camera_id}/{data}/{id_avistamento}/"
     try:
         paginador = s3_client.get_paginator("list_objects_v2")
         paginas = paginador.paginate(Bucket=S3_BUCKET_NAME, Prefix=prefixo)
