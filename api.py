@@ -17,6 +17,11 @@ Endpoints:
     GET  /listagem-datas/{camera_id}
     GET  /listagem-imagens/{camera_id}/{data}/{id_avistamento}
 
+    /detectar grava o original em trusted como:
+        avistamentos/População/<data>/<id>/<nome_do_arquivo>
+    e a imagem anotada em client como:
+        avistamentos/População/<data>/<id>/<nome_do_arquivo>
+
     Resposta 200:
     {
         "cameras": ["cam01", "cam02"]
@@ -83,6 +88,7 @@ import uuid
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timezone
 from pathlib import Path
+from urllib.parse import quote
 
 import boto3
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
@@ -101,6 +107,7 @@ ORIGENS_PERMITIDAS = ["http://107.21.219.249/", "http://localhost:4200"]
 MAX_FRAMES_AVISTAMENTO = 30   # limite de imagens por requisicao (a borda envia 10-20)
 MIN_FRAMES_ARARA = 2          # frames com deteccao para o avistamento contar como arara
 PREFIXO_AVISTAMENTOS = "avistamentos"
+CAMERA_DETECTAR = "populacao"
 # ------------------------------------------------------------------
 
 modelo: YOLO | None = None
@@ -155,9 +162,10 @@ def achar_melhor_pt() -> Path | None:
 
 def montar_url_publica(key: str) -> str:
     regiao = s3_client.meta.region_name
+    chave_codificada = quote(key, safe="/")
     if not regiao or regiao == "us-east-1":
-        return f"https://{S3_BUCKET_NAME}.s3.us-east-1.amazonaws.com/{key}"
-    return f"https://{S3_BUCKET_NAME}.s3.us-east-1.amazonaws.com/{key}"
+        return f"https://{S3_BUCKET_NAME}.s3.us-east-1.amazonaws.com/{chave_codificada}"
+    return f"https://{S3_BUCKET_NAME}.s3.us-east-1.amazonaws.com/{chave_codificada}"
 
 
 @asynccontextmanager
@@ -182,18 +190,20 @@ app.add_middleware(
 
 @app.post("/detectar", response_model=ResultadoDeteccao)
 def detectar(imagem: UploadFile = File(...)) -> ResultadoDeteccao:
-    sufixo = Path(imagem.filename or "").suffix.lower()
+    nome_arquivo = re.split(r"[\\/]", imagem.filename or "")[-1]
+    sufixo = Path(nome_arquivo).suffix.lower()
     if sufixo not in EXTENSOES_VALIDAS:
         raise HTTPException(status_code=400, detail=f"Extensao nao suportada: {sufixo or '(nenhuma)'}")
 
     request_id = uuid.uuid4().hex
+    prefixo = f"{PREFIXO_AVISTAMENTOS}/{CAMERA_DETECTAR}/{datetime.now(timezone.utc):%Y-%m-%d}/{request_id}"
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
         entrada = tmp_dir / f"{request_id}{sufixo}"
         with entrada.open("wb") as f:
             f.write(imagem.file.read())
 
-        s3_key_original = f"{request_id}{sufixo}"
+        s3_key_original = f"{prefixo}/{nome_arquivo}"
         try:
             s3_client.upload_file(str(entrada), S3_TRUSTED_BUCKET_NAME, s3_key_original)
         except Exception as exc:
@@ -209,18 +219,34 @@ def detectar(imagem: UploadFile = File(...)) -> ResultadoDeteccao:
         r = resultados[0]
         arara_presente = len(r.boxes) > 0
 
-        # o Ultralytics sempre salva a imagem processada em .jpg, independente do formato de entrada
-        arquivo_saida = Path(r.save_dir) / f"{entrada.stem}.jpg"
-        if not arquivo_saida.exists():
-            raise HTTPException(status_code=500, detail="Imagem processada nao encontrada apos a deteccao.")
+        url_s3 = ""
+        if arara_presente:
+            # o Ultralytics sempre salva a imagem processada em .jpg
+            arquivo_saida = Path(r.save_dir) / f"{entrada.stem}.jpg"
+            if not arquivo_saida.exists():
+                raise HTTPException(status_code=500, detail="Imagem processada nao encontrada apos a deteccao.")
 
-        s3_key = f"{request_id}.jpg"
-        try:
-            s3_client.upload_file(str(arquivo_saida), S3_BUCKET_NAME, s3_key)
-        except Exception as exc:
-            raise HTTPException(status_code=502, detail=f"Falha ao enviar imagem para o S3: {exc}") from exc
+            s3_key = f"{prefixo}/{nome_arquivo}"
+            try:
+                s3_client.upload_file(
+                    str(arquivo_saida),
+                    S3_BUCKET_NAME,
+                    s3_key,
+                    ExtraArgs={"ContentType": "image/jpeg"},
+                )
+            except Exception as exc:
+                raise HTTPException(status_code=502, detail=f"Falha ao enviar imagem para o S3: {exc}") from exc
+            url_s3 = montar_url_publica(s3_key)
+        else:
+            try:
+                s3_client.put_object(Bucket=S3_BUCKET_NAME, Key=f"{prefixo}/", Body=b"")
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"Falha ao criar a pasta vazia do avistamento no S3: {exc}",
+                ) from exc
 
-    return ResultadoDeteccao(arara_presente=arara_presente, url_s3=montar_url_publica(s3_key))
+    return ResultadoDeteccao(arara_presente=arara_presente, url_s3=url_s3)
 
 
 @app.get("/listagem-cameras", response_model=ResultadoListagemCameras)
