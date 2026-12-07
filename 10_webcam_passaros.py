@@ -70,7 +70,7 @@ MAX_FRAMES_POR_AVISTAMENTO = 15 # frames enviados por avistamento (api.py aceita
 PASTA_AVISTAMENTOS = Path("avistamentos")
 
 # envio para a nuvem
-API_URL: str | None = "http://54.173.238.102:8000/avistamento"   # None = nao envia
+API_URL: str | None = "http://44.214.206.24:8000/avistamento"   # None = nao envia
 INTERVALO_RETENTATIVA_S = 30    # de quanto em quanto tempo tenta reenviar os pendentes
 TIMEOUT_ENVIO_S = 120
 # ------------------------------------------------------------------
