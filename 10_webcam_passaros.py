@@ -56,6 +56,8 @@ from ultralytics import YOLO
 MODELO = Path("weights/yolo26n.pt")   # se nao existir, o Ultralytics baixa "yolo26n.pt"
 CAMERA = 0              # 0 = webcam do notebook. Tambem aceita "video.mp4" ou "rtsp://..."
 CAMERA_ID = "cam01"     # identifica a camera no S3 (letras, numeros, "-" e "_")
+CAMERA_LAT = -23.557938
+CAMERA_LONG = -46.661554
 ANALISAR_A_CADA = 5     # roda o YOLO 1 vez a cada 5 frames lidos
 CONF = 0.25             # baixo de proposito: na borda e melhor sobrar do que perder ave
 IMGSZ = 640
@@ -234,7 +236,9 @@ def enviar_avistamento(pasta: Path) -> bool:
             # entao um reenvio sobrescreve o mesmo avistamento em vez de duplicar
             resp = requests.post(API_URL, files=arquivos, timeout=TIMEOUT_ENVIO_S,
                                  data={"camera_id": CAMERA_ID, "id_avistamento": pasta.name,
-                                       "metadata": metadata})
+                                       "metadata": metadata,
+                                       "lat": f"{CAMERA_LAT:.6f}",
+                                       "long": f"{CAMERA_LONG:.6f}"})
     except requests.RequestException as exc:
         print(f"  [envio] {pasta.name}: sem conexao com a API ({exc.__class__.__name__}); "
               f"nova tentativa em {INTERVALO_RETENTATIVA_S}s")

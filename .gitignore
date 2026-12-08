@@ -4,3 +4,4 @@
 /dataset
 /treino_log.txt
 /__pycache__
+/.env

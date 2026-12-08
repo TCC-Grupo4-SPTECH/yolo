@@ -55,12 +55,15 @@ Endpoints:
         metadata:  opcional, JSON em texto enviado pela borda (inicio, fim, ...).
                    Se tiver "inicio", a <data> da pasta e a do avistamento (UTC);
                    senao, a do recebimento.
+        lat/long: opcionais; quando enviados, sao gravados apenas no MySQL.
 
     Roda o modelo em todos os frames e decide pelo avistamento inteiro: e arara
     se pelo menos MIN_FRAMES_ARARA frames tiverem deteccao (ou todos, se vierem
     menos frames que isso). Grava no S3:
         trusted: avistamentos/<camera>/<data>/<id>/frame_001.jpg ... + metadata.json
         client:  frames detectados em .../frame_001_det.jpg + resultado.json
+    Avistamentos positivos tambem sao gravados na tabela MySQL `avistamento`.
+    A coluna `urlimg` usa o frame detectado com maior confianca.
 
     Resposta 200:
     {
@@ -75,13 +78,16 @@ Endpoints:
     }
 
 Pre-requisitos:
-    pip install fastapi uvicorn python-multipart
+    pip install fastapi uvicorn python-multipart mysql-connector-python
     Modelo treinado em runs/ (veja 4_treinar.py) e credenciais AWS configuradas
     (o bucket em S3_BUCKET_NAME precisa ter leitura publica configurada).
+    Configure MYSQL_HOST, MYSQL_PORT, MYSQL_DATABASE, MYSQL_USER e MYSQL_PASSWORD
+    no ambiente antes de iniciar a API.
 """
 from __future__ import annotations
 
 import json
+import os
 import re
 import tempfile
 import uuid
@@ -91,6 +97,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 import boto3
+import mysql.connector
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
@@ -111,6 +118,7 @@ CAMERA_DETECTAR = "populacao"
 # ------------------------------------------------------------------
 
 modelo: YOLO | None = None
+modelo_nome: str | None = None
 s3_client = boto3.client("s3")
 _ID_VALIDO = re.compile(r"^[A-Za-z0-9_-]{1,64}$")   # camera_id e id_avistamento (seguro p/ chave S3)
 
@@ -170,12 +178,13 @@ def montar_url_publica(key: str) -> str:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global modelo
+    global modelo, modelo_nome
     pesos = achar_melhor_pt()
     if not pesos:
         raise RuntimeError("Nao achei nenhum best.pt em runs/. Treine o modelo antes (4_treinar.py).")
     print(f"Usando modelo: {pesos}")
     modelo = YOLO(str(pesos))
+    modelo_nome = pesos.name
     yield
 
 
@@ -188,8 +197,99 @@ app.add_middleware(
 )
 
 
+def registrar_avistamento(
+    *,
+    timestamp: str,
+    yolo_model: str,
+    yolo_class: str,
+    confiancas: list[float],
+    qtd_individuos: int,
+    urlimg: str,
+    lat: float | None,
+    longitude: float | None,
+) -> None:
+    configuracao = {
+        "host": os.getenv("MYSQL_HOST"),
+        "port": os.getenv("MYSQL_PORT"),
+        "database": os.getenv("MYSQL_DATABASE"),
+        "user": os.getenv("MYSQL_USER"),
+        "password": os.getenv("MYSQL_PASSWORD"),
+    }
+    ausentes = [
+        nome for nome in ("host", "port", "database", "user", "password")
+        if not configuracao[nome]
+    ]
+    if ausentes:
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "Configure MYSQL_HOST, MYSQL_PORT, MYSQL_DATABASE, MYSQL_USER "
+                "e MYSQL_PASSWORD para gravar avistamentos."
+            ),
+        )
+
+    try:
+        conexao = mysql.connector.connect(
+            host=configuracao["host"],
+            port=int(configuracao["port"]),
+            database=configuracao["database"],
+            user=configuracao["user"],
+            password=configuracao["password"],
+            connection_timeout=5,
+        )
+    except (mysql.connector.Error, ValueError) as exc:
+        raise HTTPException(status_code=503, detail="Nao foi possivel conectar ao banco MySQL.") from exc
+
+    cursor = None
+    try:
+        cursor = conexao.cursor()
+        cursor.execute(
+            """
+            INSERT INTO avistamento (
+                `timestamp`, yolo_model, yolo_class, yolo_confidences,
+                yolo_confidence_avg, yolo_confidence_max, yolo_precision,
+                yolo_recall, yolo_map50, qtd_individuos, urlimg, lat, `long`
+            ) VALUES (
+                %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+            )
+            """,
+            (
+                timestamp,
+                yolo_model,
+                yolo_class,
+                json.dumps(confiancas),
+                round(sum(confiancas) / len(confiancas), 4),
+                round(max(confiancas), 4),
+                None,
+                None,
+                None,
+                qtd_individuos,
+                urlimg,
+                round(lat, 6) if lat is not None else None,
+                round(longitude, 6) if longitude is not None else None,
+            ),
+        )
+        conexao.commit()
+    except mysql.connector.Error as exc:
+        conexao.rollback()
+        raise HTTPException(status_code=502, detail="Falha ao gravar o avistamento no MySQL.") from exc
+    finally:
+        if cursor is not None:
+            cursor.close()
+        conexao.close()
+
+
 @app.post("/detectar", response_model=ResultadoDeteccao)
-def detectar(imagem: UploadFile = File(...)) -> ResultadoDeteccao:
+def detectar(
+    imagem: UploadFile = File(...),
+    lat: float = Form(...),
+    longitude: float = Form(..., alias="long"),
+) -> ResultadoDeteccao:
+    if not -90 <= lat <= 90:
+        raise HTTPException(status_code=400, detail="lat deve estar entre -90 e 90.")
+    if not -180 <= longitude <= 180:
+        raise HTTPException(status_code=400, detail="long deve estar entre -180 e 180.")
+
     nome_arquivo = re.split(r"[\\/]", imagem.filename or "")[-1]
     sufixo = Path(nome_arquivo).suffix.lower()
     if sufixo not in EXTENSOES_VALIDAS:
@@ -237,6 +337,21 @@ def detectar(imagem: UploadFile = File(...)) -> ResultadoDeteccao:
             except Exception as exc:
                 raise HTTPException(status_code=502, detail=f"Falha ao enviar imagem para o S3: {exc}") from exc
             url_s3 = montar_url_publica(s3_key)
+
+            confiancas = [round(float(conf), 4) for conf in r.boxes.conf.tolist()]
+            classes_detectadas = sorted({
+                str(r.names[int(class_id)]) for class_id in r.boxes.cls.tolist()
+            })
+            registrar_avistamento(
+                timestamp=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                yolo_model=modelo_nome or "desconhecido",
+                yolo_class=", ".join(classes_detectadas),
+                confiancas=confiancas,
+                qtd_individuos=len(r.boxes),
+                urlimg=url_s3,
+                lat=lat,
+                longitude=longitude,
+            )
         else:
             try:
                 s3_client.put_object(Bucket=S3_BUCKET_NAME, Key=f"{prefixo}/", Body=b"")
@@ -401,6 +516,8 @@ def avistamento(
     camera_id: str = Form("cam01"),
     id_avistamento: str | None = Form(None),
     metadata: str | None = Form(None),
+    lat: float | None = Form(None),
+    longitude: float | None = Form(None, alias="long"),
 ) -> ResultadoAvistamento:
     # ---- validacoes (antes de gravar qualquer coisa no S3) ----
     if not imagens:
@@ -426,6 +543,12 @@ def avistamento(
             metadados_borda = json.loads(metadata)
         except json.JSONDecodeError as exc:
             raise HTTPException(status_code=400, detail=f"metadata nao e um JSON valido: {exc}") from exc
+    if (lat is None) != (longitude is None):
+        raise HTTPException(status_code=400, detail="Envie lat e long juntos.")
+    if lat is not None and not -90 <= lat <= 90:
+        raise HTTPException(status_code=400, detail="lat deve estar entre -90 e 90.")
+    if longitude is not None and not -180 <= longitude <= 180:
+        raise HTTPException(status_code=400, detail="long deve estar entre -180 e 180.")
 
     id_avistamento = id_avistamento or uuid.uuid4().hex
     recebido_em = datetime.now(timezone.utc)
@@ -510,5 +633,26 @@ def avistamento(
         })
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Falha ao enviar resultado.json para o S3: {exc}") from exc
+
+    if resultado.arara_presente:
+        frame_representativo = max(
+            (frame for frame in frames if frame.arara_presente),
+            key=lambda frame: frame.confiancas[0],
+        )
+        resultado_frame = resultados[frame_representativo.indice - 1]
+        classes_detectadas = sorted({
+            str(resultado_frame.names[int(class_id)])
+            for class_id in resultado_frame.boxes.cls.tolist()
+        })
+        registrar_avistamento(
+            timestamp=data_pasta.isoformat(timespec="seconds"),
+            yolo_model=modelo_nome or "desconhecido",
+            yolo_class=", ".join(classes_detectadas),
+            confiancas=frame_representativo.confiancas,
+            qtd_individuos=len(resultado_frame.boxes),
+            urlimg=frame_representativo.url_s3,
+            lat=lat,
+            longitude=longitude,
+        )
 
     return resultado
